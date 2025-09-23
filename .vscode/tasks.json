@@ -1,0 +1,46 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Build MCP Discord Server",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"run",
+				"build"
+			],
+			"group": "build",
+			"problemMatcher": [
+				"$tsc"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "Run MCP Discord Server",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"run",
+				"start:http"
+			],
+			"group": "test",
+			"dependsOn": "Build MCP Discord Server",
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "Watch and Build MCP Discord Server",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"run",
+				"watch"
+			],
+			"group": "build",
+			"isBackground": true,
+			"problemMatcher": [
+				"$tsc-watch"
+			]
+		}
+	]
+}

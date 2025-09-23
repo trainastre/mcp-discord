@@ -1,0 +1,19 @@
+{
+  "servers": {
+    "discord-mcp-server": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "dist/index.js"
+      ]
+    },
+    "M365AgentsToolkit MCP Server": {
+      "command": "npx",
+      "args": [
+        "@microsoft/m365agentstoolkit-mcp@latest",
+        "server",
+        "start"
+      ]
+    }
+  }
+}
