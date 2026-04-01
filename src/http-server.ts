@@ -4,7 +4,7 @@ import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import cors from 'cors';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { Client, GatewayIntentBits, ChannelType } from 'discord.js';
 import { z } from 'zod';
 import {
@@ -14,12 +14,14 @@ import {
   ListToolsRequestSchema,
   McpError,
   ReadResourceRequestSchema,
+  isInitializeRequest,
 } from '@modelcontextprotocol/sdk/types.js';
+import { randomUUID } from 'node:crypto';
 
 // Configuration schema
 const ConfigSchema = z.object({
   DISCORD_TOKEN: z.string().min(1, 'Discord token is required'),
-  PORT: z.string().default('3000'),
+  PORT: z.string().default('8001'),
 });
 
 // Input schemas for tools (same as stdio version)
@@ -46,29 +48,19 @@ const ListMembersSchema = z.object({
   limit: z.number().min(1).max(1000).optional().default(100),
 });
 
+const SESSION_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+const SESSION_CLEANUP_INTERVAL_MS = 60 * 1000; // 1 minute
+
 class DiscordMCPHttpServer {
   private app: express.Application;
-  private server: Server;
   private discordClient: Client;
   private isReady = false;
-  private activeTransports = new Map<string, {transport: SSEServerTransport, sessionId: string}>();
+  private transports = new Map<string, { transport: StreamableHTTPServerTransport, lastActivity: number }>();
+  private cleanupInterval: NodeJS.Timeout;
 
   constructor() {
     this.app = express();
     this.setupExpress();
-    
-    this.server = new Server(
-      {
-        name: 'discord-mcp-server-http',
-        version: '1.0.0',
-      },
-      {
-        capabilities: {
-          tools: {},
-          resources: {},
-        },
-      }
-    );
 
     this.discordClient = new Client({
       intents: [
@@ -80,7 +72,19 @@ class DiscordMCPHttpServer {
     });
 
     this.setupDiscordClient();
-    this.setupMCPHandlers();
+    this.cleanupInterval = setInterval(this.cleanupInactiveSessions.bind(this), SESSION_CLEANUP_INTERVAL_MS);
+  }
+
+  private cleanupInactiveSessions() {
+    const now = Date.now();
+    console.log('Running session cleanup...');
+    for (const [sessionId, sessionData] of this.transports.entries()) {
+      if (now - sessionData.lastActivity > SESSION_TIMEOUT_MS) {
+        console.log(`Closing inactive session ${sessionId} due to timeout.`);
+        sessionData.transport.close(); // This will trigger the onclose event
+        this.transports.delete(sessionId); // Also remove it here to be safe
+      }
+    }
   }
 
   private setupExpress() {
@@ -88,34 +92,117 @@ class DiscordMCPHttpServer {
       origin: '*', // Configure this properly for production
       credentials: true,
       methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'Accept']
+      allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'mcp-session-id']
     }));
     
-    this.app.use(express.json());
+    // Explicitly parse JSON for all requests with a wider type match
+    this.app.use(express.json({ 
+      type: ['application/json', 'text/plain'],             // Handle cases where Content-Type might be plain text
+      limit: '10mb'
+    }));
     
-    // Root endpoint that handles SSE connections
-    this.app.get('/', (req: Request, res: Response) => {
-      console.log('Root endpoint accessed');
-      if (req.headers.accept?.includes('text/event-stream')) {
-        console.log('SSE connection requested at root');
-        const transport = new SSEServerTransport('/', res);
-        this.server.connect(transport);
-      } else {
-        res.json({
-          name: 'Discord MCP Server',
-          version: '1.0.0',
-          transport: 'sse',
-          endpoints: {
-            sse: '/sse',
-            messages: '/messages',
-            health: '/health',
-            info: '/info'
-          },
-          message: 'Use SSE endpoint at /sse for MCP communication, messages sent to /messages'
-        });
+    this.app.all('/mcp', async (req: Request, res: Response) => {
+      const sessionId = req.headers['mcp-session-id'] as string | undefined;
+      console.log(`MCP ${req.method} request received at /mcp (Session: ${sessionId || 'new'})`);
+      
+      if (req.method === 'POST') {
+        console.log(`Headers: ${JSON.stringify(req.headers)}`);
+        console.log(`Body received: ${req.body ? 'Yes' : 'No'}`);
+        if (req.body) {
+          console.log(`Body content: ${JSON.stringify(req.body)}`);
+        }
+      }
+
+      try {
+        // Update activity timestamp for any request on an existing session
+        if (sessionId && this.transports.has(sessionId)) {
+          this.transports.get(sessionId)!.lastActivity = Date.now();
+        }
+
+        if (req.method === 'POST') {
+          if (sessionId && this.transports.has(sessionId)) {
+            console.log(`Processing POST message for session: ${sessionId}`);
+            await this.transports.get(sessionId)!.transport.handleRequest(req, res, req.body);
+          } else if (!sessionId && isInitializeRequest(req.body)) {
+            console.log('Establishing new MCP session via Streamable HTTP');
+            
+            const server = new Server(
+              { name: 'discord-mcp-server-http', version: '1.0.0' },
+              { capabilities: { tools: {}, resources: {} } }
+            );
+            this.setupMCPHandlers(server);
+
+            const transport = new StreamableHTTPServerTransport({
+              sessionIdGenerator: () => randomUUID(),
+              onsessioninitialized: (id) => {
+                console.log(`Session initialized with ID: ${id}`);
+                this.transports.set(id, { transport, lastActivity: Date.now() });
+              }
+            });
+
+            transport.onclose = () => {
+              const sid = transport.sessionId;
+              if (sid) {
+                console.log(`Transport closed for session ${sid}, removing from map`);
+                this.transports.delete(sid);
+              }
+            };
+
+            await server.connect(transport as any);
+            await transport.handleRequest(req, res, req.body);
+          } else {
+            console.warn('Bad POST request: No session ID or not an initialize request');
+            res.status(400).json({
+              jsonrpc: '2.0',
+              error: {
+                code: -32000,
+                message: 'Bad Request: No valid session ID provided, session expired, or not a valid initialize request'
+              },
+              id: req.body?.id || null
+            });
+          }
+        } else if (req.method === 'GET' || req.method === 'DELETE') {
+          if (sessionId && this.transports.has(sessionId)) {
+            console.log(`${req.method} request for session: ${sessionId}`);
+            await this.transports.get(sessionId)!.transport.handleRequest(req, res);
+          } else {
+            console.warn(`Bad ${req.method} request: Missing or invalid session ID: ${sessionId}`);
+            res.status(400).send(`Invalid or missing session ID: ${sessionId}`);
+          }
+        } else if (req.method === 'OPTIONS') {
+            res.status(204).send();
+        } else {
+          res.status(405).send('Method Not Allowed');
+        }
+      } catch (error) {
+        console.error(`Error handling ${req.method} at /mcp:`, error);
+        if (!res.headersSent) {
+          const errorResponse = {
+            jsonrpc: '2.0' as const,
+            error: {
+              code: ErrorCode.InternalError,
+              message: 'Internal server error',
+              data: { details: error instanceof Error ? error.message : String(error) }
+            },
+            id: req.body?.id ?? null
+          };
+          res.status(500).json(errorResponse);
+        }
       }
     });
-    
+
+    // Root endpoint as a landing page or info
+    this.app.get('/', (req: Request, res: Response) => {
+      res.json({
+        name: 'Discord MCP Server',
+        version: '1.0.0',
+        transport: 'streamable-http',
+        endpoint: '/mcp',
+        health: '/health',
+        info: '/info'
+      });
+    });
+
     // Health check endpoint
     this.app.get('/health', (req: Request, res: Response) => {
       res.json({ 
@@ -125,342 +212,25 @@ class DiscordMCPHttpServer {
       });
     });
 
-    // MCP HTTP endpoint (for HTTP POST requests)
-    this.app.post('/mcp', (req: Request, res: Response) => {
-      console.log('MCP HTTP request received:', req.body);
-      res.status(501).json({
-        error: 'HTTP transport not implemented',
-        message: 'Please use SSE endpoint at /sse for MCP communication'
-      });
-    });
-
-    // SSE endpoint for establishing event stream (GET only)
-    this.app.get('/sse', (req: Request, res: Response) => {
-      console.log('GET request to /sse endpoint - establishing SSE connection');
-      console.log('Headers:', req.headers);
-      
-      if (req.headers.accept?.includes('text/event-stream')) {
-        // Generate a unique session ID for this connection
-        const sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-        console.log(`Creating SSE transport for session: ${sessionId}`);
-        
-        // The SSE transport tells the client to POST to '/messages?sessionId=<id>'
-        const transport = new SSEServerTransport('/messages', res);
-        this.activeTransports.set(sessionId, { transport, sessionId: transport.sessionId });
-        
-        // Clean up when connection closes
-        res.on('close', () => {
-          console.log(`SSE connection closed for session: ${transport.sessionId}`);
-          this.activeTransports.delete(transport.sessionId);
-        });
-        
-        // Connect the MCP server to this transport
-        // This should handle all MCP protocol messages through the SSE stream
-        this.server.connect(transport);
-        
-        console.log(`MCP server connected to SSE transport for session: ${transport.sessionId}`);
-      } else {
-        res.json({
-          name: 'Discord MCP Server - SSE Endpoint',
-          version: '1.0.0',
-          transport: 'sse',
-          message: 'This is the SSE endpoint for MCP communication. Use Accept: text/event-stream header to establish SSE connection.',
-          messageEndpoint: '/messages',
-          activeSessions: this.activeTransports.size
-        });
-      }
-    });
-
-    
-    // Messages endpoint for POST requests (SSE transport pattern)
-    this.app.post('/messages', async (req: Request, res: Response) => {
-      console.log('POST request to /messages endpoint - SSE transport pattern');
-      console.log('Headers:', req.headers);
-      console.log('Body:', req.body);
-      console.log('Query:', req.query);
-      
-      // Extract session ID from URL query parameter (added by SSE transport)
-      const sessionId = req.query.sessionId as string | undefined;
-      
-      if (!sessionId) {
-        console.error('No session ID provided in request URL');
-        res.status(400).json({
-          jsonrpc: '2.0',
-          error: {
-            code: -32600,
-            message: 'Missing sessionId parameter in URL'
-          },
-          id: null
-        });
-        return;
-      }
-      
-      // Find the transport by session ID
-      const transportData = Array.from(this.activeTransports.values())
-        .find(data => data.sessionId === sessionId);
-      
-      if (!transportData) {
-        console.error(`No active transport found for session ID: ${sessionId}`);
-        res.status(404).json({
-          jsonrpc: '2.0',
-          error: {
-            code: -32000,
-            message: 'Session not found or expired'
-          },
-          id: null
-        });
-        return;
-      }
-      
-      try {
-        // Use the SSE transport's handlePostMessage method
-        console.log(`Processing message through SSE transport for session: ${sessionId}`);
-        await transportData.transport.handlePostMessage(req, res, req.body);
-      } catch (error) {
-        console.error('Error handling SSE transport message:', error);
-        if (!res.headersSent) {
-          res.status(500).json({
-            jsonrpc: '2.0',
-            error: {
-              code: -32603,
-              message: 'Internal server error'
-            },
-            id: null
-          });
-        }
-      }
-    });
-
     // Get server info endpoint for web clients
     this.app.get('/info', (req: Request, res: Response) => {
       res.json({
         name: 'Discord MCP Server (HTTP)',
         version: '1.0.0',
-        description: 'MCP server for Discord API integration with HTTP/SSE transport',
+        description: 'MCP server for Discord API integration with Streamable HTTP transport',
         endpoints: {
-          sse: '/sse',
+          mcp: '/mcp',
           health: '/health',
           info: '/info'
         },
-        transport: 'sse',
+        transport: 'streamable-http',
         ready: this.isReady
       });
     });
   }
 
-  // Common MCP message handler for both /sse and /messages endpoints
-  private async handleMCPMessage(req: Request, res: Response) {
-    console.log('Headers:', req.headers);
-    console.log('Body:', req.body);
-    console.log(`Active transports: ${this.activeTransports.size}`);
-    
-    // For now, try to use the most recent transport
-    // In a proper implementation, we'd need session management
-    const transports = Array.from(this.activeTransports.values());
-    if (transports.length > 0) {
-      const transportData = transports[transports.length - 1]; // Use most recent
-      if (transportData) {
-        const { transport, sessionId } = transportData;
-        console.log(`Found active transport for session: ${sessionId}, processing MCP message`);
-      
-        // Process the MCP message properly
-        try {
-          const mcpMessage = req.body;
-          console.log(`Processing MCP message: ${mcpMessage.method} (id: ${mcpMessage.id})`);
-          
-          // For initialize request, return proper MCP response
-          if (mcpMessage.method === 'initialize') {
-            const initializeResponse = {
-              jsonrpc: '2.0',
-              id: mcpMessage.id,
-              result: {
-                protocolVersion: '2024-11-05',
-                capabilities: {
-                  tools: {},
-                  resources: {},
-                },
-                serverInfo: {
-                  name: 'discord-mcp-server-http',
-                  version: '1.0.0'
-                }
-              }
-            };
-            console.log('Sending initialize response:', initializeResponse);
-            res.status(200).json(initializeResponse);
-          } else if (mcpMessage.method === 'tools/list') {
-            // Return the list of Discord tools
-            const toolsListResponse = {
-              jsonrpc: '2.0',
-              id: mcpMessage.id,
-              result: {
-                tools: [
-                  {
-                    name: 'send_message',
-                    description: 'Send a message to a Discord channel',
-                    inputSchema: {
-                      type: 'object',
-                      properties: {
-                        channelId: { type: 'string', description: 'The ID of the channel to send the message to' },
-                        content: { type: 'string', description: 'The content of the message to send' },
-                      },
-                      required: ['channelId', 'content'],
-                    },
-                  },
-                  {
-                    name: 'get_messages',
-                    description: 'Get recent messages from a Discord channel',
-                    inputSchema: {
-                      type: 'object',
-                      properties: {
-                        channelId: { type: 'string', description: 'The ID of the channel to get messages from' },
-                        limit: { type: 'number', description: 'Number of messages to retrieve (1-100)', minimum: 1, maximum: 100, default: 10 },
-                      },
-                      required: ['channelId'],
-                    },
-                  },
-                  {
-                    name: 'get_channel_info',
-                    description: 'Get information about a Discord channel',
-                    inputSchema: {
-                      type: 'object',
-                      properties: {
-                        channelId: { type: 'string', description: 'The ID of the channel to get information about' },
-                      },
-                      required: ['channelId'],
-                    },
-                  },
-                  {
-                    name: 'get_server_info',
-                    description: 'Get information about a Discord server/guild',
-                    inputSchema: {
-                      type: 'object',
-                      properties: {
-                        serverId: { type: 'string', description: 'The ID of the server/guild to get information about' },
-                      },
-                      required: ['serverId'],
-                    },
-                  },
-                  {
-                    name: 'list_servers',
-                    description: 'List all Discord servers the bot is connected to',
-                    inputSchema: { type: 'object', properties: {} },
-                  },
-                  {
-                    name: 'list_channels',
-                    description: 'List all channels in a Discord server',
-                    inputSchema: {
-                      type: 'object',
-                      properties: {
-                        serverId: { type: 'string', description: 'The ID of the server to list channels from' },
-                      },
-                      required: ['serverId'],
-                    },
-                  },
-                  {
-                    name: 'list_members',
-                    description: 'List all members in a Discord server',
-                    inputSchema: {
-                      type: 'object',
-                      properties: {
-                        serverId: { type: 'string', description: 'The ID of the server to list members from' },
-                        limit: { type: 'number', description: 'Number of members to retrieve (1-1000)', minimum: 1, maximum: 1000, default: 100 },
-                      },
-                      required: ['serverId'],
-                    },
-                  },
-                ]
-              }
-            };
-            console.log('Sending tools/list response with', toolsListResponse.result.tools.length, 'tools');
-            res.status(200).json(toolsListResponse);
-          } else if (mcpMessage.method === 'tools/call') {
-            // Handle tool calls by routing to our Discord handlers
-            console.log('Processing tool call:', mcpMessage.params?.name);
-            try {
-              let result;
-              switch (mcpMessage.params?.name) {
-                case 'send_message':
-                  result = await this.handleSendMessage(mcpMessage.params.arguments);
-                  break;
-                case 'get_messages':
-                  result = await this.handleGetMessages(mcpMessage.params.arguments);
-                  break;
-                case 'get_channel_info':
-                  result = await this.handleGetChannelInfo(mcpMessage.params.arguments);
-                  break;
-                case 'get_server_info':
-                  result = await this.handleGetServerInfo(mcpMessage.params.arguments);
-                  break;
-                case 'list_servers':
-                  result = await this.handleListServers();
-                  break;
-                case 'list_channels':
-                  result = await this.handleListChannels(mcpMessage.params.arguments);
-                  break;
-                case 'list_members':
-                  result = await this.handleListMembers(mcpMessage.params.arguments);
-                  break;
-                default:
-                  throw new Error(`Unknown tool: ${mcpMessage.params?.name}`);
-              }
-              
-              const toolCallResponse = {
-                jsonrpc: '2.0',
-                id: mcpMessage.id,
-                result
-              };
-              console.log('Sending tool call response for:', mcpMessage.params?.name);
-              res.status(200).json(toolCallResponse);
-            } catch (error) {
-              console.error('Tool call error:', error);
-              res.status(200).json({
-                jsonrpc: '2.0',
-                id: mcpMessage.id,
-                error: {
-                  code: -32603,
-                  message: 'Tool execution failed',
-                  data: { details: String(error) }
-                }
-              });
-            }
-          } else {
-            // For other methods, we'd need to route them to the MCP server
-            // This is a placeholder - in practice we'd need to properly integrate with the transport
-            res.status(200).json({
-              jsonrpc: '2.0',
-              id: mcpMessage.id,
-              error: {
-                code: -32601,
-                message: 'Method not implemented in HTTP mode',
-                data: { method: mcpMessage.method }
-              }
-            });
-          }
-        } catch (error) {
-          console.error('Error processing MCP message:', error);
-          res.status(500).json({
-            jsonrpc: '2.0',
-            id: req.body?.id || null,
-            error: {
-              code: -32603,
-              message: 'Internal error',
-              data: { details: String(error) }
-            }
-          });
-        }
-      }
-    } else {
-      console.log('No active SSE transport found');
-      res.status(503).json({
-        error: 'No active SSE connection',
-        message: 'Establish SSE connection with GET /sse first',
-        activeSessions: this.activeTransports.size
-      });
-    }
-  }
-
   private setupDiscordClient() {
-    this.discordClient.once('ready', (client) => {
+    this.discordClient.once('clientReady', (client) => {
       console.log(`Discord bot ready! Logged in as ${client.user.tag}`);
       this.isReady = true;
     });
@@ -470,9 +240,9 @@ class DiscordMCPHttpServer {
     });
   }
 
-  private setupMCPHandlers() {
+  private setupMCPHandlers(server: Server) {
     // Copy the same handlers from index.ts
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => {
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
         tools: [
           {
@@ -553,7 +323,7 @@ class DiscordMCPHttpServer {
       };
     });
 
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (!this.isReady) {
         throw new McpError(ErrorCode.InternalError, 'Discord client is not ready');
       }
@@ -583,7 +353,7 @@ class DiscordMCPHttpServer {
       }
     });
 
-    this.server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
       return {
         resources: [
           {
@@ -596,7 +366,7 @@ class DiscordMCPHttpServer {
       };
     });
 
-    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
       if (!this.isReady) {
         throw new McpError(ErrorCode.InternalError, 'Discord client is not ready');
       }
@@ -771,7 +541,7 @@ class DiscordMCPHttpServer {
       // Start HTTP server
       this.app.listen(port, () => {
         console.log(`Discord MCP HTTP Server running on port ${port}`);
-        console.log(`SSE endpoint: http://localhost:${port}/sse`);
+        console.log(`MCP endpoint: http://localhost:${port}/mcp`);
         console.log(`Health check: http://localhost:${port}/health`);
         console.log(`Server info: http://localhost:${port}/info`);
       });
